@@ -1,0 +1,252 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Overlay</title>
+  <style>
+    * { margin: 0; padding: 0; box-sizing: border-box; }
+    body {
+      background: #111; color: #fff;
+      font-family: 'Noto Sans JP', 'Yu Gothic UI', sans-serif;
+      display: flex; flex-direction: column;
+      align-items: center; justify-content: center;
+      min-height: 100vh; gap: 16px; padding: 20px;
+    }
+
+    .panel {
+      background: #1e1e1e; border: 1px solid #333;
+      border-radius: 14px; padding: 20px 24px;
+      width: 440px; max-width: 100%;
+    }
+    .panel h3 { margin-bottom: 14px; font-size: 1rem; color: #aaa; }
+
+    .row { display: flex; justify-content: space-between; align-items: center; margin-bottom: 10px; }
+    .row label { font-size: 0.82rem; color: #bbb; }
+    .row input[type=range] { width: 160px; }
+    .row input[type=color] { width: 44px; height: 28px; border: none; background: none; cursor: pointer; }
+
+    #pipBtn {
+      width: 100%; padding: 14px;
+      font-size: 1rem; font-weight: bold;
+      background: #1a73e8; color: #fff;
+      border: none; border-radius: 8px; cursor: pointer;
+      margin-top: 6px;
+    }
+    #pipBtn:hover { background: #1557b0; }
+    #pipBtn:disabled { background: #444; cursor: default; }
+
+    #statusDot {
+      font-size: 0.78rem; color: #555; text-align: center; margin-top: 8px;
+    }
+
+    #preview-wrap {
+      border: 1px solid #333; border-radius: 8px; overflow: hidden;
+      line-height: 0;
+    }
+    canvas { background: #000; display: block; }
+    #video { position: fixed; top: -9999px; }
+
+    .lang-row { display: flex; gap: 10px; margin-bottom: 10px; }
+    .lang-row label { font-size: 0.82rem; color: #bbb; cursor: pointer; display: flex; align-items: center; gap: 4px; }
+  </style>
+</head>
+<body>
+
+<div class="panel">
+  <h3>字幕オーバーレイ設定</h3>
+
+  <div class="lang-row">
+    <label><input type="radio" name="lang" value="en" checked> English only</label>
+    <label><input type="radio" name="lang" value="ja"> + 日本語訳</label>
+  </div>
+
+  <div class="row">
+    <label>フォントサイズ</label>
+    <input type="range" id="fontSize" min="20" max="72" value="38">
+  </div>
+  <div class="row">
+    <label>日本語サイズ (%)</label>
+    <input type="range" id="jpScale" min="40" max="100" value="65">
+  </div>
+  <div class="row">
+    <label>行間</label>
+    <input type="range" id="lineGap" min="4" max="60" value="20">
+  </div>
+  <div class="row">
+    <label>文字色</label>
+    <input type="color" id="textColor" value="#00e5ff">
+  </div>
+
+  <button id="pipBtn">▶ 最前面表示を開始 (PiP)</button>
+  <div id="statusDot">接続中…</div>
+</div>
+
+<div id="preview-wrap">
+  <canvas id="canvas" width="800" height="220"></canvas>
+</div>
+<video id="video" muted playsinline></video>
+
+<script>
+  const canvas   = document.getElementById('canvas');
+  const ctx      = canvas.getContext('2d');
+  const video    = document.getElementById('video');
+  const pipBtn   = document.getElementById('pipBtn');
+  const statusEl = document.getElementById('statusDot');
+
+  const cfg = {
+    fontSize:  document.getElementById('fontSize'),
+    jpScale:   document.getElementById('jpScale'),
+    lineGap:   document.getElementById('lineGap'),
+    color:     document.getElementById('textColor'),
+  };
+
+  // ── State ──────────────────────────────────────────────────
+  let currentEn  = '';
+  let currentJp  = '';
+  let prevEn     = '';
+  let targetLang = 'en';
+  let abortCtrl  = null;
+
+  document.querySelectorAll('input[name=lang]').forEach(r =>
+    r.addEventListener('change', () => { targetLang = r.value; })
+  );
+
+  // ── Canvas draw loop ───────────────────────────────────────
+  function wrapText(text, x, maxWidth, lineH) {
+    const chars = [...text];
+    let line = '', lines = [];
+    for (const ch of chars) {
+      const test = line + ch;
+      if (ctx.measureText(test).width > maxWidth && line) {
+        lines.push(line); line = ch;
+      } else { line = test; }
+    }
+    if (line) lines.push(line);
+    return lines;
+  }
+
+  function draw() {
+    const W = canvas.width, H = canvas.height;
+    ctx.fillStyle = '#000';
+    ctx.fillRect(0, 0, W, H);
+
+    const baseSize = parseInt(cfg.fontSize.value);
+    const jpSize   = baseSize * (parseInt(cfg.jpScale.value) / 100);
+    const gap      = parseInt(cfg.lineGap.value);
+    const pad      = 30;
+    const maxW     = W - pad * 2;
+
+    let y = pad + baseSize;
+
+    // Previous line - dimmed
+    if (prevEn) {
+      ctx.fillStyle = '#444';
+      ctx.font = `${Math.round(baseSize * 0.65)}px sans-serif`;
+      ctx.textAlign = 'left';
+      const prevLines = wrapText(prevEn, pad, maxW, Math.round(baseSize * 0.65) * 1.3);
+      // only show first line of prev
+      ctx.fillText(prevLines[0] || '', pad, y);
+      y += Math.round(baseSize * 0.65) * 1.3 + gap * 0.5;
+    }
+
+    // Current English
+    ctx.fillStyle = cfg.color.value;
+    ctx.font = `bold ${baseSize}px sans-serif`;
+    ctx.textAlign = 'left';
+    const enLines = wrapText(currentEn || '● Listening…', pad, maxW, baseSize * 1.3);
+    for (const ln of enLines.slice(0, 3)) {
+      ctx.fillText(ln, pad, y);
+      y += baseSize * 1.3;
+    }
+
+    // Japanese translation below
+    if (targetLang === 'ja' && currentJp) {
+      ctx.fillStyle = '#aaaaaa';
+      ctx.font = `${jpSize}px sans-serif`;
+      y += gap;
+      const jpLines = wrapText(currentJp, pad, maxW, jpSize * 1.3);
+      for (const ln of jpLines.slice(0, 2)) {
+        ctx.fillText(ln, pad, y);
+        y += jpSize * 1.3;
+      }
+    }
+
+    // Resize canvas height to fit content
+    const needed = Math.max(120, y + pad);
+    if (Math.abs(canvas.height - needed) > 10) canvas.height = needed;
+
+    requestAnimationFrame(draw);
+  }
+  draw();
+
+  // ── PiP button ─────────────────────────────────────────────
+  pipBtn.onclick = async () => {
+    try {
+      video.srcObject = canvas.captureStream(30);
+      await video.play();
+      await video.requestPictureInPicture();
+      pipBtn.textContent = '✓ 最前面表示中';
+      pipBtn.disabled = true;
+    } catch (e) {
+      statusEl.textContent = 'PiPエラー: ' + e.message;
+    }
+  };
+
+  video.addEventListener('leavepictureinpicture', () => {
+    pipBtn.textContent = '▶ 最前面表示を開始 (PiP)';
+    pipBtn.disabled = false;
+  });
+
+  // ── Translation ────────────────────────────────────────────
+  async function translate(text) {
+    if (abortCtrl) abortCtrl.abort();
+    abortCtrl = new AbortController();
+    currentJp = '';
+    try {
+      const r = await fetch('/api/translate', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ text, target_lang: 'ja' }),
+        signal: abortCtrl.signal,
+      });
+      if (!r.ok) return;
+      const reader = r.body.getReader(), dec = new TextDecoder();
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        currentJp += dec.decode(value, { stream: true });
+      }
+    } catch (e) {
+      if (e.name !== 'AbortError') currentJp = '[error]';
+    }
+  }
+
+  // ── WebSocket ──────────────────────────────────────────────
+  function connect() {
+    const ws = new WebSocket(`${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}/ws/view`);
+    ws.onopen  = () => { statusEl.textContent = '● 接続中'; statusEl.style.color = '#2a6'; };
+    ws.onclose = () => {
+      statusEl.textContent = '○ 切断 - 再接続中…';
+      statusEl.style.color = '#933';
+      setTimeout(connect, 3000);
+    };
+    ws.onerror = () => {};
+    ws.onmessage = async ({ data }) => {
+      let m; try { m = JSON.parse(data); } catch { return; }
+      if (m.type === 'final' && m.text) {
+        prevEn     = currentEn;
+        currentEn  = m.text;
+        currentJp  = '';
+        if (targetLang === 'ja') translate(m.text);
+      } else if (m.type === 'partial' && m.text) {
+        currentEn = m.text;
+      } else if (m.type === 'session_start') {
+        prevEn = currentEn = currentJp = '';
+      }
+    };
+  }
+  connect();
+</script>
+</body>
+</html>

@@ -1,0 +1,7 @@
+# Local GPU ASR server only. Use a separate virtual environment.
+# Install the PyTorch build that matches your CUDA version first.
+torch
+qwen-asr
+fastapi
+uvicorn[standard]
+numpy

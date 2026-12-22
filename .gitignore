@@ -1,0 +1,18 @@
+.env
+.venv*/
+__pycache__/
+*.pyc
+.pytest_cache/
+
+# Session data: never commit
+recordings/
+*.wav
+*.webm
+*.mp3
+
+# Your own reference documents and vocabulary
+context/*
+!context/.gitkeep
+
+# TLS certificate and key
+*.pem
