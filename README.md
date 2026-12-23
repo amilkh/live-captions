@@ -133,3 +133,7 @@ No third-party source code was identified in this repository. It installs or cal
 | respx | BSD-3-Clause |
 
 Gemini and OpenAI are external services with their own terms.
+
+## Licence
+
+This code is released under the [MIT License](LICENSE). The components above keep their own licences.
