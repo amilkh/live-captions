@@ -37,6 +37,13 @@
         </div>
       </header>
 
+      <form id="keyForm" class="key-form" hidden>
+        <label for="keyInput">Presenter token</label>
+        <input id="keyInput" type="password" autocomplete="current-password" required />
+        <button class="btn btn-mic mic-on" type="submit">Open</button>
+        <span id="keyHint" class="error-line" role="alert"></span>
+      </form>
+
       <div class="panels">
         <!-- Left: live transcript -->
         <section class="panel panel-transcript">

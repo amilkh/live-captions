@@ -16,6 +16,28 @@ os.environ["QWEN_SKIP_LOAD"] = "1"
 
 from tests.conftest import PRESENTER_TOKEN
 
+AUTH = {"Authorization": f"Bearer {PRESENTER_TOKEN}"}
+
+
+def start_msg(token=PRESENTER_TOKEN, fresh=True):
+    return {"type": "start", "token": token, "fresh": fresh}
+
+
+class FakeASR:
+    """Stand-in for the connection to the ASR server: takes audio, never answers."""
+    async def send(self, data): pass
+    async def close(self): pass
+    def __aiter__(self): return self
+    async def __anext__(self):
+        await asyncio.Event().wait()
+
+
+@pytest.fixture()
+def fake_asr(monkeypatch):
+    async def connect(*args, **kwargs):
+        return FakeASR()
+    monkeypatch.setattr("app.main.websockets.connect", connect)
+
 
 # ---------------------------------------------------------------------------
 # Health
@@ -49,22 +71,28 @@ class TestRouting:
         assert r.status_code == 200
         assert b"<!doctype html" in r.content.lower()
 
-    def test_presenter_page_accepts_token(self, client):
-        r = client.get(f"/?t={PRESENTER_TOKEN}", follow_redirects=False)
+    def test_presenter_page_opens_without_a_token_and_holds_none(self, client):
+        r = client.get("/presenter", follow_redirects=False)
         assert r.status_code == 200
         assert b"<!doctype html" in r.content.lower()
+        assert PRESENTER_TOKEN not in r.text
 
-    @pytest.mark.parametrize("url", ["/", "/?t=wrong", "/?t="])
-    def test_presenter_page_refuses_without_token(self, client, url):
-        for host in ("testserver", "localhost:8080", "127.0.0.1:8080"):
-            r = client.get(url, follow_redirects=False, headers={"host": host})
-            assert r.status_code == 302
-            assert r.headers["location"] == "/?view"
+    @pytest.mark.parametrize("token", [PRESENTER_TOKEN, "wrong", ""])
+    def test_old_link_leads_to_the_token_form(self, client, token):
+        r = client.get(f"/?t={token}", follow_redirects=False)
+        assert r.status_code == 302
+        assert r.headers["location"] == "/presenter"
+
+    @pytest.mark.parametrize("headers, expected", [
+        (AUTH, True), ({}, False), ({"Authorization": "Bearer wrong"}, False),
+        ({"Authorization": f"Basic {PRESENTER_TOKEN}"}, False)])
+    def test_config_says_whether_the_token_is_right(self, client, headers, expected):
+        assert client.get("/api/config", headers=headers).json()["presenter"] is expected
 
     def test_presenter_page_is_not_a_static_file(self, client):
         assert client.get("/static/index.html").status_code == 404
 
-    @pytest.mark.parametrize("url", ["/teacher", "/?view", "/api/config", "/api/health"])
+    @pytest.mark.parametrize("url", ["/teacher", "/presenter", "/?view", "/api/config", "/api/health"])
     def test_token_is_never_handed_out(self, client, url):
         r = client.get(url, follow_redirects=False)
         assert PRESENTER_TOKEN not in r.text + str(r.headers)
@@ -94,13 +122,13 @@ class TestQR:
 # ---------------------------------------------------------------------------
 
 class TestBroadcast:
-    def test_broadcast_requires_token(self, client):
-        r = client.post("/api/broadcast",
-                        json={"text": "hello", "lang": "en"})
+    @pytest.mark.parametrize("url", ["/api/broadcast", f"/api/broadcast?t={PRESENTER_TOKEN}"])
+    def test_broadcast_requires_token_in_header(self, client, url):
+        r = client.post(url, json={"text": "hello", "lang": "en"})
         assert r.status_code == 403
 
     def test_broadcast_accepts_presenter_token(self, client):
-        r = client.post(f"/api/broadcast?t={PRESENTER_TOKEN}",
+        r = client.post("/api/broadcast", headers=AUTH,
                         json={"text": "テスト", "lang": "ja"})
         assert r.status_code == 200
         assert r.json()["ok"] is True
@@ -112,7 +140,7 @@ class TestBroadcast:
         assert r.status_code == 403
 
     def test_broadcast_appends_to_session_transcript(self, client, app):
-        client.post(f"/api/broadcast?t={PRESENTER_TOKEN}",
+        client.post("/api/broadcast", headers=AUTH,
                     json={"text": "記録テスト", "lang": "ja"})
         assert "記録テスト" in app.state.session_transcript
 
@@ -121,7 +149,7 @@ class TestBroadcast:
         # Fill transcript to cap + 5
         for i in range(m.SESSION_TRANSCRIPT_CAP + 5):
             app.state.session_transcript.append(f"entry-{i}")
-        client.post(f"/api/broadcast?t={PRESENTER_TOKEN}",
+        client.post("/api/broadcast", headers=AUTH,
                     json={"text": "overflow", "lang": "ja"})
         assert len(app.state.session_transcript) == m.SESSION_TRANSCRIPT_CAP
 
@@ -140,7 +168,7 @@ class TestBroadcastDelivery:
         q: asyncio.Queue = asyncio.Queue()
         app.state.viewer_queues.add(q)
         try:
-            client.post(f"/api/broadcast?t={PRESENTER_TOKEN}",
+            client.post("/api/broadcast", headers=AUTH,
                         json={"text": "キューテスト", "lang": "ja"})
             assert not q.empty(), "Queue should have received the broadcast message"
             msg = json.loads(q.get_nowait())
@@ -156,7 +184,7 @@ class TestBroadcastDelivery:
         for q in queues:
             app.state.viewer_queues.add(q)
         try:
-            client.post(f"/api/broadcast?t={PRESENTER_TOKEN}",
+            client.post("/api/broadcast", headers=AUTH,
                         json={"text": "全員テスト", "lang": "ja"})
             for i, q in enumerate(queues):
                 assert not q.empty(), f"Queue {i} did not receive the broadcast"
@@ -170,7 +198,7 @@ class TestBroadcastDelivery:
         """End-to-end: broadcast POST → viewer WebSocket delivery."""
         with client.websocket_connect("/ws/view") as ws:
             ws.receive_json()  # consume initial ping
-            client.post(f"/api/broadcast?t={PRESENTER_TOKEN}",
+            client.post("/api/broadcast", headers=AUTH,
                         json={"text": "パイプラインテスト", "lang": "ja"})
             msg = ws.receive_json()
             assert msg["type"] == "final"
@@ -344,17 +372,108 @@ class TestViewerWebSocket:
 class TestPresenterWebSocket:
     def test_bridge_error_when_asr_down(self, client, monkeypatch):
         monkeypatch.setattr("app.main.REMOTE_WS_URL", "ws://127.0.0.1:9")
-        with client.websocket_connect(f"/ws?t={PRESENTER_TOKEN}") as ws:
+        with client.websocket_connect("/ws") as ws:
+            ws.send_json(start_msg())
             msg = ws.receive_json()
             assert msg["type"] == "error"
             assert "connect" in msg["message"].lower()
 
-    @pytest.mark.parametrize("url", ["/ws", "/ws?t=wrong"])
-    def test_bridge_refuses_without_token(self, client, url):
-        with pytest.raises(WebSocketDisconnect) as refused:
-            with client.websocket_connect(url, headers={"host": "127.0.0.1:8080"}):
-                pass
+    @pytest.mark.parametrize("first", [
+        json.dumps(start_msg("wrong")), json.dumps(start_msg("")), json.dumps(start_msg(None)),
+        json.dumps({"type": "start"}), json.dumps({"type": "config", "language": "ja"}),
+        json.dumps([1]), "1", "not json", '{"type": "start", "token": "\\ud800"}', b"\x00\x00"])
+    def test_bridge_refuses_without_token(self, client, fake_asr, first):
+        with client.websocket_connect(f"/ws?t={PRESENTER_TOKEN}", headers={"host": "127.0.0.1:8080"}) as ws:
+            ws.send_bytes(first) if isinstance(first, bytes) else ws.send_text(first)
+            with pytest.raises(WebSocketDisconnect) as refused:
+                ws.receive_json()
         assert refused.value.code == 1008
+
+    def test_bridge_refuses_when_the_start_message_is_late(self, client, fake_asr, monkeypatch):
+        monkeypatch.setattr("app.main.START_TIMEOUT", 0.05)
+        with client.websocket_connect("/ws") as ws:
+            with pytest.raises(WebSocketDisconnect) as refused:
+                ws.receive_json()
+        assert refused.value.code == 1008
+
+    def test_token_is_not_passed_on_to_the_asr_server(self, client, monkeypatch):
+        sent = []
+
+        class Recorder(FakeASR):
+            async def send(self, data): sent.append(data)
+
+        async def connect(*args, **kwargs):
+            return Recorder()
+
+        monkeypatch.setattr("app.main.websockets.connect", connect)
+        with client.websocket_connect("/ws") as ws:
+            ws.send_json(start_msg())
+            ws.receive_json()
+            ws.send_text('{"type": "config", "language": "ja"}')
+            ws.send_bytes(b"\x01\x00")
+        assert sent == ['{"type": "config", "language": "ja"}', b"\x01\x00"]
+
+    def test_start_clears_the_captions_and_a_reconnect_keeps_them(self, client, app, fake_asr):
+        app.state.session_transcript.append("発話A")
+        with client.websocket_connect("/ws/view") as viewer:
+            viewer.receive_json()  # ping
+            with client.websocket_connect("/ws") as ws:
+                ws.send_json(start_msg(fresh=False))
+                client.post("/api/broadcast", headers=AUTH, json={"text": "発話B", "lang": "ja"})
+                assert viewer.receive_json()["text"] == "発話B"   # no session_start before it
+            assert app.state.session_transcript == ["発話A", "発話B"]
+            with client.websocket_connect("/ws") as ws:
+                ws.send_json(start_msg(fresh=True))
+                assert ws.receive_json()["type"] == "session_start"
+                assert viewer.receive_json()["type"] == "session_start"
+            assert app.state.session_transcript == []
+
+
+# ---------------------------------------------------------------------------
+# ASR status - tells the presenter page when it can leave browser speech
+# ---------------------------------------------------------------------------
+
+class TestStatus:
+    def test_needs_the_token(self, client):
+        assert client.get("/api/status").status_code == 403
+
+    @respx.mock
+    @pytest.mark.parametrize("answer, ok", [
+        (httpx.Response(200, json={"ok": True}), True),
+        (httpx.Response(200, json={"ok": False}), False),
+        (httpx.Response(200, text="not json"), False),
+        (httpx.Response(200, json=[]), False),
+        (httpx.Response(502), False),
+        (httpx.ConnectError("down"), False)])
+    def test_reports_the_asr_server(self, client, answer, ok):
+        route = respx.get("http://127.0.0.1:9000/health")
+        route.side_effect = answer if isinstance(answer, Exception) else None
+        if not isinstance(answer, Exception):
+            route.return_value = answer
+        assert client.get("/api/status", headers=AUTH).json() == {"asr_ok": ok}
+
+
+# ---------------------------------------------------------------------------
+# Log filter - masks a token that still arrives in an address
+# ---------------------------------------------------------------------------
+
+class TestHideToken:
+    @pytest.mark.parametrize("args, shown", [
+        (("127.0.0.1:5", "GET", "/?t=s3cret", "1.1", 302), "/?t=***"),
+        (("127.0.0.1:5", "/ws?lang=ja&t=s3cret&x=1"), "/ws?lang=ja&t=***&x=1"),
+        (("< TEXT '{\"type\":\"start\",\"token\":\"s3cret\",\"fresh\":true}'",),
+         "< TEXT '{\"type\":\"start\",\"token\":\"***\",\"fresh\":true}'"),
+        (("127.0.0.1:5", "GET", "/api/health", "1.1", 200), "/api/health")])
+    def test_masks_token(self, app, args, shown):
+        import logging
+        for name in ("uvicorn.error", "uvicorn.access"):
+            logger = logging.getLogger(name)
+            record = logger.makeRecord(name, logging.INFO, "", 0, "%s " * len(args), args, None)
+            logger.filter(record)
+            assert "s3cret" not in record.getMessage()
+            assert shown in record.args
+            if len(args) == 5:
+                assert record.args[4] == args[4]   # uvicorn formats the status code as a number
 
 
 # ---------------------------------------------------------------------------
@@ -375,8 +494,8 @@ class TestStartup:
         with TestClient(app) as c:
             token = app.state.presenter_token
             assert len(token) >= 32
-            assert c.get("/", follow_redirects=False).status_code == 302
-            assert c.get(f"/?t={token}", follow_redirects=False).status_code == 200
+            r = c.get("/api/config", headers={"Authorization": f"Bearer {token}"})
+            assert r.json()["presenter"] is True
 
 
 # ---------------------------------------------------------------------------
@@ -389,35 +508,23 @@ class TestRecording:
         self.dir = tmp_path / "rec"
         monkeypatch.setattr("app.main.RECORDINGS_DIR", self.dir)
 
-    def _present(self, app, monkeypatch):
+    def _present(self, app):
         """Send one audio chunk through /ws to a stand-in ASR server, plus the HTTP routes."""
-        class FakeASR:
-            def __init__(self): self.got = asyncio.Event()
-            async def send(self, data): self.got.set()
-            async def close(self): pass
-            def __aiter__(self): return self
-            async def __anext__(self):
-                await asyncio.Event().wait()
-
-        async def connect(*args, **kwargs):
-            return FakeASR()
-
-        monkeypatch.setattr("app.main.websockets.connect", connect)
-        qs = f"t={PRESENTER_TOKEN}"
-        with TestClient(app) as c:
-            with c.websocket_connect(f"/ws?{qs}") as ws:
+        with TestClient(app, headers=AUTH) as c:
+            with c.websocket_connect("/ws") as ws:
+                ws.send_json(start_msg())
                 assert ws.receive_json()["type"] == "session_start"
                 ws.send_bytes(b"\x00\x00" * 3200)
-            c.post(f"/api/broadcast?{qs}", json={"text": "hello", "lang": "en"})
-            return [c.post(f"/api/{route}?{qs}&session=s1", content=b"x").status_code
+            c.post("/api/broadcast", json={"text": "hello", "lang": "en"})
+            return [c.post(f"/api/{route}?session=s1", content=b"x").status_code
                     for route in ("save-audio", "append-audio")]
 
-    def test_off_by_default_writes_nothing(self, app, monkeypatch):
-        assert self._present(app, monkeypatch) == [403, 403]
+    def test_off_by_default_writes_nothing(self, app, fake_asr):
+        assert self._present(app) == [403, 403]
         assert not self.dir.exists()
 
-    def test_on_writes_audio_and_transcript(self, app, monkeypatch):
+    def test_on_writes_audio_and_transcript(self, app, fake_asr, monkeypatch):
         monkeypatch.setattr("app.main.RECORD_SESSIONS", True)
-        assert self._present(app, monkeypatch) == [200, 200]
+        assert self._present(app) == [200, 200]
         names = sorted(p.name.split("_")[0] for p in self.dir.iterdir())
         assert names == ["lecture", "session", "transcript"]

@@ -9,6 +9,9 @@ const viewLink        = document.getElementById("viewLink");
 const qrToggle        = document.getElementById("qrToggle");
 const qrPopup         = document.getElementById("qrPopup");
 const qrUrl           = document.getElementById("qrUrl");
+const keyForm         = document.getElementById("keyForm");
+const keyInput        = document.getElementById("keyInput");
+const keyHint         = document.getElementById("keyHint");
 
 const LANG_LABELS = { ja: "JA", en: "EN", zh: "ZH" };
 const TARGET_LABELS = { en: "EN", ja: "JP", zh: "ZH" };
@@ -31,16 +34,45 @@ function syncTargetToSource(srcLang) {
 // ?view  → read-only viewer (audience)
 const isViewer = new URLSearchParams(location.search).has("view");
 
-// Presenter token from the page URL, sent with /ws and the presenter API calls
-const PRESENTER_TOKEN = new URLSearchParams(location.search).get("t") || "";
+// Presenter token: from the #k=... part of the link, then remembered in this browser. Browsers never send
+// the # part to a server, and the token goes out only in a header or in the first /ws message, so it does
+// not reach the URLs that servers and proxies log.
+const TOKEN_STORE = "presenterToken";
 
-// Server settings: viewer link, and whether this session is recorded (off by default)
-const configReady = fetch("/api/config")
+function loadPresenterToken() {
+  if (isViewer) return "";
+  const m = location.hash.match(/[#&]k=([^&]+)/);
+  if (m) {
+    let token = m[1];
+    try { token = decodeURIComponent(token); } catch (_) {}
+    history.replaceState(null, "", location.pathname + location.search);
+    savePresenterToken(token);
+    return token;
+  }
+  try { return localStorage.getItem(TOKEN_STORE) || ""; } catch (_) { return ""; }
+}
+
+function savePresenterToken(token) {
+  try { localStorage.setItem(TOKEN_STORE, token); } catch (_) {}
+}
+
+let presenterToken = loadPresenterToken();
+// A new #k= link opened in this tab changes only the fragment, so load the page again.
+window.addEventListener("hashchange", () => { if (/[#&]k=/.test(location.hash)) location.reload(); });
+
+function authHeaders(extra = {}) {
+  return presenterToken ? { ...extra, Authorization: `Bearer ${presenterToken}` } : extra;
+}
+
+// Server settings: viewer link, whether this session is recorded (off by default), and whether our token is right
+const fetchConfig = () => fetch("/api/config", { headers: authHeaders() })
   .then((r) => (r.ok ? r.json() : {}))
   .catch(() => ({}));
+let configReady = fetchConfig();
 
 let ws;
 let isRunning = false;
+let micGen = 0;              // changes on every Start and Stop, so work left over from an earlier session stops itself
 let partialEl = null;
 let lastFinalText = "";
 
@@ -55,10 +87,7 @@ let _recordingSessionId = null;  // YYYYMMDD_HHMMSS fixed at mic-start; shared a
 let _chunkIndex = 0;             // chunk 0 = WebM init segment (must use /save not /append)
 
 function _sessionQs() {
-  const t = PRESENTER_TOKEN ? `t=${encodeURIComponent(PRESENTER_TOKEN)}` : "";
-  const s = _recordingSessionId ? `session=${encodeURIComponent(_recordingSessionId)}` : "";
-  const parts = [t, s].filter(Boolean);
-  return parts.length ? `?${parts.join("&")}` : "";
+  return _recordingSessionId ? `?session=${encodeURIComponent(_recordingSessionId)}` : "";
 }
 
 function startRecording(stream) {
@@ -81,7 +110,7 @@ function startRecording(stream) {
     // Chunk 0 contains the WebM init segment - use save (creates/truncates file).
     // Subsequent chunks use append so we never lose more than 5 s on a crash.
     const endpoint = _chunkIndex === 0 ? "/api/save-audio" : "/api/append-audio";
-    fetch(`${endpoint}${_sessionQs()}`, { method: "POST", body: e.data }).catch(() => {});
+    fetch(`${endpoint}${_sessionQs()}`, { method: "POST", headers: authHeaders(), body: e.data }).catch(() => {});
     _chunkIndex++;
   };
   mediaRecorder.start(5000); // fire ondataavailable every 5 s
@@ -92,7 +121,7 @@ function stopRecordingAndDownload() {
   mediaRecorder.onstop = () => {
     if (recordedChunks.length === 0) return;
     const blob = new Blob(recordedChunks, { type: mediaRecorder.mimeType });
-    fetch(`/api/save-audio${_sessionQs()}`, { method: "POST", body: blob }).catch(() => {});
+    fetch(`/api/save-audio${_sessionQs()}`, { method: "POST", headers: authHeaders(), body: blob }).catch(() => {});
     // Also download locally as backup
     const url = URL.createObjectURL(blob);
     const a   = document.createElement("a");
@@ -118,22 +147,21 @@ let usingWebSpeech = false;
 let _speechCommitInterval = null;
 
 async function postBroadcast(text, lang, translation = "") {
-  const qs = PRESENTER_TOKEN ? `?t=${encodeURIComponent(PRESENTER_TOKEN)}` : "";
-  await fetch(`/api/broadcast${qs}`, {
+  await fetch("/api/broadcast", {
     method: "POST",
-    headers: { "Content-Type": "application/json" },
+    headers: authHeaders({ "Content-Type": "application/json" }),
     body: JSON.stringify({ text, lang, translation }),
   });
 }
 
 function startWebSpeech() {
   if (usingWebSpeech) return;
+  usingWebSpeech = true;   // also without browser support, so that returnToServer() still brings the server back
   const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
   if (!SR) {
     addErrorLine("Web Speech API not supported in this browser (try Chrome).");
     return;
   }
-  usingWebSpeech = true;
   const langVal = languageSelect?.value || "ja";
   const bcp47 = langVal === "ja" ? "ja-JP" : langVal === "zh" ? "zh-CN" : "en-US";
   addStatusLine(`[status] Using Web Speech API (${bcp47}) - no server needed`);
@@ -465,7 +493,7 @@ function handleWsMessage(event) {
       clearPartial();
       addErrorLine(`Error: ${msg.message}`);
       // Auto-fallback to Web Speech when the ASR backend errors (rate limits, etc.)
-      if (!isViewer && !usingWebSpeech) { stopServerAudio(); startWebSpeech(); }
+      if (!isViewer && isRunning && !usingWebSpeech) { stopServerAudio(); startWebSpeech(); returnToServer(); }
     }
   } catch {
     addStatusLine(String(event.data));
@@ -531,37 +559,55 @@ function connectViewerSSE() {
 
 function wsUrl() {
   const proto = location.protocol === "https:" ? "wss:" : "ws:";
-  return `${proto}//${location.host}/ws?t=${encodeURIComponent(PRESENTER_TOKEN)}`;
+  return `${proto}//${location.host}/ws`;
 }
 
-async function connectSocket() {
+// fresh: only on Start Mic. A reconnect must not clear the captions on the viewers' screens.
+async function connectSocket(fresh = false) {
   if (ws && ws.readyState <= 1) return;
-  ws = new WebSocket(wsUrl());
-  ws.binaryType = "arraybuffer";
+  const gen = micGen;
+  const sock = new WebSocket(wsUrl());
+  sock.binaryType = "arraybuffer";
+  ws = sock;
+  await new Promise((res, rej) => {
+    const timer = setTimeout(() => { sock.close(); rej(new Error("connect timeout")); }, 5000);
+    sock.onopen = () => { clearTimeout(timer); res(); };
+    sock.onerror = () => { clearTimeout(timer); rej(new Error("socket error")); };
+  });
+  if (gen !== micGen) { sock.close(); throw new Error("stopped while connecting"); }
+  sock.send(JSON.stringify({ type: "start", token: presenterToken, fresh }));
 
-  await new Promise((res, rej) => { ws.onopen = res; ws.onerror = rej; });
-
-  ws.onclose = () => {
+  sock.onclose = (e) => {
+    if (ws !== sock || gen !== micGen) return;          // replaced or stopped: nothing to do
+    if (e.code === 1008) { stopMic(); askForToken(); return; }
     if (isRunning && !usingWebSpeech) {
       clearPartial();
       addStatusLine("[status] Connection dropped - reconnecting…");
-      micButton.className = "btn btn-mic mic-on";
-      setTimeout(async () => {
-        try {
-          ws = null;
-          await connectSocket();
-          addStatusLine("[status] Reconnected.");
-        } catch (e) {
-          addErrorLine(`Reconnect failed - stopping mic: ${e}`);
-          stopMic();
-        }
-      }, 1500);
+      reconnect(gen);
     }
   };
-  ws.onmessage = handleWsMessage;
-
+  sock.onmessage = handleWsMessage;
   pushLanguageConfig(languageSelect.value);
   micButton.className = "btn btn-mic mic-on";
+}
+
+// About 12 s of retries (a server restart takes a few seconds) before falling back to browser speech.
+async function reconnect(gen) {
+  for (let attempt = 1; attempt <= 8; attempt++) {
+    await new Promise((r) => setTimeout(r, 1500));
+    if (!isRunning || usingWebSpeech || gen !== micGen) return;
+    try {
+      ws = null;
+      await connectSocket();
+      addStatusLine("[status] Reconnected.");
+      return;
+    } catch (_) {}
+  }
+  if (!isRunning || usingWebSpeech || gen !== micGen) return;
+  addErrorLine("Server reconnect failed - switching to browser speech");
+  stopServerAudio();
+  startWebSpeech();
+  returnToServer();
 }
 
 // ---------------------------------------------------------------------------
@@ -571,6 +617,33 @@ async function connectSocket() {
 
 let audioCtx = null;
 let micStream = null;
+let unsent = [];             // PCM chunks waiting for the socket
+const MAX_UNSENT = 75;       // 75 chunks of 200 ms = 15 s
+let returnWaitMs = 15000;    // wait before trying the server again; doubles after each fallback, up to 2 min
+
+// Browser speech recognition misses words, so go back to the server as soon as it answers again.
+async function returnToServer() {
+  const gen = micGen, wait = returnWaitMs;
+  returnWaitMs = Math.min(returnWaitMs * 2, 120000);
+  const waiting = () => isRunning && usingWebSpeech && gen === micGen;
+  while (waiting()) {
+    await new Promise((r) => setTimeout(r, wait));
+    if (!waiting()) return;
+    try {
+      const r = await fetch("/api/status", { cache: "no-store", headers: authHeaders(), signal: AbortSignal.timeout(5000) });
+      if (!(await r.json()).asr_ok || !waiting()) continue;
+      if (ws) { const old = ws; ws = null; old.close(); }
+      await connectSocket();
+      if (!waiting()) return;
+      stopWebSpeech();
+      await startServerAudio();
+      if (!usingWebSpeech && gen === micGen) addStatusLine("[status] Back on server ASR");
+      return;
+    } catch (_) {
+      if (isRunning && !usingWebSpeech && gen === micGen) { stopServerAudio(); startWebSpeech(); }
+    }
+  }
+}
 
 function micConstraints() {
   const deviceId = micDeviceSelect.value;
@@ -586,16 +659,25 @@ function micConstraints() {
 }
 
 async function startServerAudio() {
-  await connectSocket();
-  micStream = await navigator.mediaDevices.getUserMedia(micConstraints());
-  audioCtx = new AudioContext();
-  await audioCtx.audioWorklet.addModule("/static/pcm-worklet.js");
+  const gen = micGen;
+  // Stop was pressed, or the server reported an error, while we were waiting
+  const superseded = () => gen !== micGen || usingWebSpeech;
+  await connectSocket(true);
+  const stream = await navigator.mediaDevices.getUserMedia(micConstraints());
+  if (superseded()) { stream.getTracks().forEach((t) => t.stop()); return; }
+  micStream = stream;
+  const ctx = audioCtx = new AudioContext();
+  await ctx.audioWorklet.addModule("/static/pcm-worklet.js");
+  if (superseded()) return;   // stopServerAudio() has already closed ctx and the stream
   const src = audioCtx.createMediaStreamSource(micStream);
   const node = new AudioWorkletNode(audioCtx, "pcm-recorder", {
     processorOptions: { targetSampleRate: 16000, chunkMillis: 200 },
   });
   node.port.onmessage = (e) => {
-    if (ws && ws.readyState === WebSocket.OPEN) ws.send(e.data);
+    // Keep the last 15 s while the socket is down, so that a short network drop loses no speech.
+    unsent.push(e.data);
+    if (unsent.length > MAX_UNSENT) unsent.shift();
+    if (ws && ws.readyState === WebSocket.OPEN) { for (const chunk of unsent) ws.send(chunk); unsent = []; }
   };
   const mute = audioCtx.createGain();
   mute.gain.value = 0;             // keep the graph pulling without playback
@@ -605,11 +687,15 @@ async function startServerAudio() {
 }
 
 function stopServerAudio() {
+  unsent = [];
   if (audioCtx) { audioCtx.close().catch(() => {}); audioCtx = null; }
   if (micStream) { micStream.getTracks().forEach((t) => t.stop()); micStream = null; }
 }
 
 async function startMic() {
+  const gen = ++micGen;
+  if ((await configReady).presenter === false) { askForToken(); return; }
+  if (gen !== micGen) return;
   partialEl = null;
   lastFinalText = "";
 
@@ -626,33 +712,63 @@ async function startMic() {
     const constraints = deviceId
       ? { audio: { deviceId: { exact: deviceId } } }
       : { audio: true };
-    recordingStream = await navigator.mediaDevices.getUserMedia(constraints);
+    const stream = await navigator.mediaDevices.getUserMedia(constraints);
+    if (gen !== micGen) { stream.getTracks().forEach((t) => t.stop()); return; }
+    recordingStream = stream;
     startRecording(recordingStream);
     addStatusLine("[status] This session is being recorded");
   } catch (_) { /* recording unavailable - continue without it */ }
 
+  if (gen !== micGen) return;   // started or stopped again meanwhile
   isRunning = true;
   micButton.textContent = "Stop Mic";
   micButton.className = "btn btn-mic mic-on";
   try {
     await startServerAudio();
   } catch (e) {
+    if (gen !== micGen || usingWebSpeech) return;
     addErrorLine(`Server ASR unavailable (${e}), using Web Speech`);
     stopServerAudio();
     startWebSpeech();
+    returnToServer();
   }
 }
 
 function stopMic() {
+  micGen++;
   isRunning = false;
+  returnWaitMs = 15000;
   clearPartial();
   stopWebSpeech();
   stopServerAudio();
   stopRecordingAndDownload();
-  if (ws && ws.readyState === WebSocket.OPEN) ws.close();
+  if (ws) { ws.close(); ws = null; }   // also one that is still connecting
   micButton.textContent = "Start Mic";
   micButton.className = "btn btn-mic mic-off";
 }
+
+// ---------------------------------------------------------------------------
+// Token form - shown when the server refuses the token this browser has
+// ---------------------------------------------------------------------------
+
+function askForToken(hint = presenterToken ? "The server did not accept this browser's token." : "") {
+  keyHint.textContent = hint;
+  keyForm.hidden = false;
+  keyInput.focus();
+}
+
+keyForm.addEventListener("submit", async (e) => {
+  e.preventDefault();
+  presenterToken = keyInput.value.trim();
+  if (!presenterToken) return;
+  configReady = fetchConfig();
+  const { presenter } = await configReady;
+  if (!presenter) { askForToken(presenter === false ? undefined : "Could not reach the server."); return; }
+  savePresenterToken(presenterToken);
+  keyInput.value = "";
+  keyForm.hidden = true;
+  startMic().catch(() => {});
+});
 
 // ---------------------------------------------------------------------------
 // Init
@@ -717,11 +833,12 @@ updateHint();
 // Save audio to the server when the tab closes so closing without Stop Mic doesn't lose the recording.
 // pagehide fires more reliably than beforeunload on mobile/Chrome.
 window.addEventListener("pagehide", () => {
-  if (!PRESENTER_TOKEN) return;
+  if (!presenterToken) return;
   if (!mediaRecorder || mediaRecorder.state === "inactive") return;
   if (recordedChunks.length === 0) return;
   const blob = new Blob(recordedChunks, { type: mediaRecorder.mimeType || "audio/webm" });
-  navigator.sendBeacon(`/api/save-audio${_sessionQs()}`, blob);
+  // keepalive lets the request outlive the page, like sendBeacon, which cannot send the token header
+  fetch(`/api/save-audio${_sessionQs()}`, { method: "POST", headers: authHeaders(), body: blob, keepalive: true }).catch(() => {});
 });
 
 micDeviceSelect.addEventListener("change", saveMicPreference);
@@ -747,7 +864,7 @@ async function refreshViewUrl() {
   if (viewLink) { viewLink.href = url; }
   if (qrUrl)    { qrUrl.textContent = url; }
   const qrImg = document.querySelector(".qr-img");
-  if (qrImg) qrImg.src = `/api/qr?t=${Date.now()}`;
+  if (qrImg) qrImg.src = `/api/qr?v=${Date.now()}`;
 }
 refreshViewUrl();
 

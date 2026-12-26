@@ -25,7 +25,7 @@ The ASR servers share one small WebSocket protocol, so `REMOTE_WS_URL` is the on
 | `asr/realtime_server.py` | OpenAI Realtime API, streaming | `OPENAI_API_KEY` |
 | `asr/whisper_api_server.py` | OpenAI transcription API, batch requests | `OPENAI_API_KEY` |
 
-If the ASR server cannot be reached, the presenter page switches to the browser's Web Speech API.
+If the ASR server cannot be reached, the presenter page switches to the browser's Web Speech API, and returns to the server by itself once it answers again.
 
 ## Stack
 
@@ -63,18 +63,26 @@ Then start the web app in another terminal:
 uvicorn app.main:app --env-file .env --port 8080
 ```
 
-- Presenter: `http://localhost:8080/?t=<PRESENTER_TOKEN>`. The page asks for the microphone and starts on load.
+- Presenter: `http://localhost:8080/presenter#k=<PRESENTER_TOKEN>`. The page remembers the token in that browser and removes it from the address bar, so later `http://localhost:8080/presenter` is enough. Without a token, the page asks for one. It then asks for the microphone and starts on load.
 - Viewer: <http://localhost:8080/?view>
 - Floating caption window: <http://localhost:8080/static/overlay.html>
 
 The server does not start without `PRESENTER_TOKEN`. On your own machine you can set `LOCAL_MODE=true` instead, and the server logs a presenter link with a new random token at each start.
 
-Browsers only allow the microphone on `localhost` or HTTPS. To present from another device, create a certificate and run the small TLS proxy, then open `https://<host>:8443/?t=<PRESENTER_TOKEN>`:
+Browsers only allow the microphone on `localhost` or HTTPS. To present from another device, create a certificate and run the small TLS proxy, then open `https://<host>:8443/presenter#k=<PRESENTER_TOKEN>`:
 
 ```bash
 openssl req -x509 -newkey rsa:2048 -nodes -days 365 -keyout key.pem -out cert.pem -subj "/CN=live-captions"
 python3 scripts/ssl_proxy.py 8443 8080
 ```
+
+### Updating from the first version
+
+The first version took the token from the address (`/?t=...`), and servers and proxies write addresses to their logs. After updating:
+
+1. Set a new `PRESENTER_TOKEN` and restart the web app. The token in old logs then opens nothing.
+2. Open the new link once: `/presenter#k=<PRESENTER_TOKEN>`. Old `/?t=...` links lead to a page that asks for the token.
+3. If your own scripts call `/api/broadcast`, `/api/save-audio` or `/api/append-audio`, send the header `Authorization: Bearer <PRESENTER_TOKEN>`. A script that connects to `/ws` sends `{"type": "start", "token": "<PRESENTER_TOKEN>", "fresh": true}` as its first message.
 
 ### Optional context
 
@@ -104,15 +112,18 @@ Tests that need speech clips are skipped unless you add your own to `tests/fixtu
 - **One translation per line for viewers.** On the server ASR path, the app translates each final once and sends the result to every viewer, in order, so viewers do not each trigger a request.
 - **Two viewer transports.** Some networks block WebSocket upgrades. After three failed connections, the viewer page moves to server-sent events.
 - **Presenter and viewer are separate.** The presenter page, `/ws` and the calls that post captions or audio need the presenter token, including from `localhost`. Viewers get a receive-only feed.
+- **The presenter token stays out of URLs.** The link carries it after `#`, which browsers do not send. The page then sends it in the `Authorization` header, or in the first `/ws` message, because browsers cannot set headers on a WebSocket. If someone opens an old `/?t=...` link, the app masks the token in uvicorn's log.
+- **Speech is kept during short drops.** The presenter page holds up to 15 seconds of audio while the connection is down and sends it after reconnecting. Audio sent just before the browser notices the drop can still be lost. Captions already shown stay on the viewers' screens.
 - **Recording is opt-in.** Nothing is written to disk unless `RECORD_SESSIONS=true`. When it is on, the presenter page says so and uploads audio every 5 seconds, so a crash loses only the last few seconds.
 - **Lightweight retrieval.** `/api/ask` ranks text chunks by word and Japanese character-pair overlap, with no embedding model or vector database.
 
 ## Known limits
 
-- **One shared presenter token.** There are no user accounts. The token is part of the page URL, so it can appear in browser history and server logs.
+- **One shared presenter token.** There are no user accounts. The presenter's browser keeps the token in local storage, so use a browser profile that others do not share. To change it, set a new `PRESENTER_TOKEN` and restart.
 - **Viewer routes are open.** Anyone who can reach the server can read the captions and call `/api/translate` and `/api/ask`, which use your API keys. Add authentication or rate limits before exposing it to the internet.
 - **Cloud services receive your data.** Gemini and OpenAI get the caption text, and the OpenAI ASR servers get the audio. The browser's Web Speech fallback may also send audio to the browser vendor. For local processing, use the Qwen server with Ollama and leave both API keys empty.
-- **One session at a time.** State is in memory in a single process. A new presenter connection clears the current transcript.
+- **One session at a time.** State is in memory in a single process. Start Mic clears the current transcript; an automatic reconnect does not.
+- **Replayed audio depends on the ASR server.** `asr/realtime_server.py` transcribes everything it receives. The other two decode a window of the latest few seconds, so after a longer drop they can still miss the start of the replayed audio.
 - **The OpenAI Realtime server ignores the page's language menu.** It uses `TRANSCRIPTION_LANGUAGE`, and it sends final lines only, not partials.
 - **Hallucination filtering is a fixed list.** Real speech that matches it, such as "Thank you", is dropped too.
 - **No accuracy or latency benchmark is included.**

@@ -3,6 +3,7 @@ import io
 import json
 import logging
 import os
+import re
 import secrets
 import threading
 import wave
@@ -25,11 +26,33 @@ from starlette.requests import HTTPConnection
 logger = logging.getLogger("app")
 
 
+class HideToken(logging.Filter):
+    """Mask presenter tokens in uvicorn's log lines, for example when someone opens an old /?t=... link."""
+
+    _token = re.compile(r"""([?&]t=|"token":\s*")[^&\s"']+""")
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        if isinstance(record.args, tuple):
+            record.args = tuple(self._mask(a) for a in record.args)
+        return True
+
+    def _mask(self, arg):
+        text = str(arg)
+        masked = self._token.sub(r"\1***", text)
+        return arg if masked == text else masked
+
+
+for _name in ("uvicorn.error", "uvicorn.access"):
+    logging.getLogger(_name).addFilter(HideToken())
+
+
 def _env_flag(name: str) -> bool:
     return os.getenv(name, "false").strip().lower() in {"1", "true", "yes", "on"}
 
 
 REMOTE_WS_URL     = os.getenv("REMOTE_WS_URL", "ws://127.0.0.1:9000/ws")
+# ws://host:port/ws -> http://host:port/health
+ASR_HEALTH_URL    = os.getenv("ASR_HEALTH_URL", re.sub(r"^ws", "http", REMOTE_WS_URL).rsplit("/", 1)[0] + "/health")
 OLLAMA_URL        = os.getenv("OLLAMA_URL", "http://127.0.0.1:11434")
 OLLAMA_MODEL      = os.getenv("OLLAMA_MODEL", "qwen2.5:14b")
 TRANSLATION_MODEL = os.getenv("TRANSLATION_MODEL", "qwen2.5-coder:7b")
@@ -62,6 +85,7 @@ CORS_ORIGINS    = [o.strip() for o in os.getenv("CORS_ORIGINS", "").split(",") i
 # Optional "source=target, source=target" term list for the LLM translators.
 TRANSLATION_GLOSSARY = os.getenv("TRANSLATION_GLOSSARY", "")
 SESSION_TRANSCRIPT_CAP = 200
+START_TIMEOUT = 10.0  # seconds a new /ws connection has to send its start message
 
 _http: Optional[httpx.AsyncClient] = None
 
@@ -73,7 +97,7 @@ def _resolve_presenter_token() -> str:
     if not LOCAL_MODE:
         raise RuntimeError("PRESENTER_TOKEN is not set. Set it, or set LOCAL_MODE=true on your own machine.")
     token = secrets.token_urlsafe(24)
-    logging.getLogger("uvicorn.error").info("Local mode: presenter page is /?t=%s", token)
+    logging.getLogger("uvicorn.error").info("Local mode: presenter page is /presenter#k=%s", token)
     return token
 
 
@@ -105,7 +129,7 @@ app.add_middleware(
     CORSMiddleware,
     allow_origins=CORS_ORIGINS,
     allow_methods=["POST", "GET", "OPTIONS"],
-    allow_headers=["Content-Type"],
+    allow_headers=["Authorization", "Content-Type"],
 )
 app.mount("/static", StaticFiles(directory=str(_STATIC_DIR)), name="static")
 
@@ -126,7 +150,7 @@ def _view_url(request: Request) -> str:
 
 @app.get("/api/config")
 async def client_config(request: Request) -> dict:
-    return {"view_url": _view_url(request), "recording": RECORD_SESSIONS}
+    return {"view_url": _view_url(request), "recording": RECORD_SESSIONS, "presenter": _is_presenter(request)}
 
 
 # ---------------------------------------------------------------------------
@@ -199,10 +223,26 @@ def _retrieve(query: str, k: int = 6) -> list[str]:
 # Auth helper
 # ---------------------------------------------------------------------------
 
-def _is_presenter(conn: HTTPConnection) -> bool:
-    """True when the request or WebSocket carries the presenter token (?t=...)."""
-    given = conn.query_params.get("t", "")
+# The token never travels in a URL, because servers and proxies log URLs. HTTP calls send it in the
+# Authorization header. Browsers cannot set headers on a WebSocket, so /ws takes it in the first message.
+
+def _token_ok(conn: HTTPConnection, given: str) -> bool:
     return secrets.compare_digest(given.encode(), conn.app.state.presenter_token.encode())
+
+
+def _is_presenter(request: Request) -> bool:
+    """True when the request carries "Authorization: Bearer <presenter token>"."""
+    scheme, _, given = request.headers.get("authorization", "").partition(" ")
+    return scheme.lower() == "bearer" and _token_ok(request, given.strip())
+
+
+async def _start_message(ws: WebSocket) -> Optional[dict]:
+    """Read {"type": "start", "token": ..., "fresh": ...}. None when it is late, malformed or has the wrong token."""
+    try:
+        msg = json.loads(await asyncio.wait_for(ws.receive_text(), START_TIMEOUT))
+        return msg if msg["type"] == "start" and _token_ok(ws, msg["token"]) else None
+    except (asyncio.TimeoutError, WebSocketDisconnect, AttributeError, LookupError, TypeError, ValueError):
+        return None
 
 
 # ---------------------------------------------------------------------------
@@ -234,14 +274,37 @@ async def health() -> dict:
     return {"ok": True, "remote_ws_url": REMOTE_WS_URL, "chunks": len(_chunks)}
 
 
-@app.get("/")
-async def index(request: Request) -> Response:
-    if "view" not in request.query_params and not _is_presenter(request):
-        return RedirectResponse(url="/?view", status_code=302)
+@app.get("/api/status")
+async def status(request: Request) -> dict:
+    """Is the ASR server up? The presenter page asks before it leaves browser speech recognition."""
+    if not _is_presenter(request):
+        raise HTTPException(status_code=403, detail="Forbidden")
+    try:
+        r = await _http.get(ASR_HEALTH_URL, timeout=2.0)
+        return {"asr_ok": r.status_code == 200 and bool(r.json().get("ok"))}
+    except (httpx.HTTPError, ValueError, AttributeError):
+        return {"asr_ok": False}
+
+
+def _page() -> FileResponse:
     return FileResponse(
         str(_PAGES_DIR / "index.html"),
         headers={"Cache-Control": "no-cache, must-revalidate"},
     )
+
+
+@app.get("/")
+async def index(request: Request) -> Response:
+    if "view" in request.query_params:
+        return _page()
+    # Old presenter links (/?t=...) lead to the page that asks for the token; the token in them is ignored.
+    return RedirectResponse(url="/presenter" if "t" in request.query_params else "/?view", status_code=302)
+
+
+@app.get("/presenter")
+async def presenter() -> Response:
+    """The page is public. It holds no token: it reads one from its #k=... fragment, or asks for it."""
+    return _page()
 
 
 @app.post("/api/broadcast")
@@ -496,10 +559,12 @@ async def _drain(q: asyncio.Queue) -> None:
 
 @app.websocket("/ws")
 async def bridge(client_ws: WebSocket) -> None:
-    if not _is_presenter(client_ws):
-        await client_ws.close(code=1008)  # refused before the handshake completes
-        return
     await client_ws.accept()
+    start = await _start_message(client_ws)
+    if start is None:
+        with suppress(RuntimeError, WebSocketDisconnect):
+            await client_ws.close(code=1008)
+        return
     state = client_ws.app.state
 
     try:
@@ -518,11 +583,13 @@ async def bridge(client_ws: WebSocket) -> None:
         await client_ws.close()
         return
 
-    session_start = json.dumps({"type": "session_start"})
-    await client_ws.send_text(session_start)
-    for q in list(state.viewer_queues):
-        q.put_nowait(session_start)
-    state.session_transcript.clear()
+    # "fresh" marks a press of Start Mic. A reconnect leaves it out, so the captions so far stay on every screen.
+    if start.get("fresh"):
+        session_start = json.dumps({"type": "session_start"})
+        await client_ws.send_text(session_start)
+        for q in list(state.viewer_queues):
+            q.put_nowait(session_start)
+        state.session_transcript.clear()
 
     recorder: Optional[WavRecorder] = None
     loop = asyncio.get_event_loop()
